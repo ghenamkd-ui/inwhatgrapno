@@ -10,6 +10,7 @@ import {
   Gamepad2,
   Headphones,
   Home,
+  KeyRound,
   Loader2,
   LogOut,
   Menu,
@@ -43,6 +44,7 @@ import { GrapAiView } from './components/GrapAiView';
 import { OmanNewsView } from './components/OmanNewsView';
 import { ProfileView } from './components/ProfileView';
 import { QuickAssistantModal } from './components/QuickAssistantModal';
+import { QuickPinSetupScreen, QuickPinUnlockScreen } from './components/QuickPinScreens';
 import { ReelsView } from './components/ReelsView';
 import { ScientificInnovationsView } from './components/ScientificInnovationsView';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -83,6 +85,12 @@ import {
   upsertSavedAccount,
   type SavedAccountSession,
 } from './utils/api';
+import {
+  clearQuickLockSession,
+  getQuickLockSession,
+  type QuickLockSession,
+  syncDeviceQuickLockToken,
+} from './utils/quickPin';
 
 type AppTab =
   | 'feed'
@@ -106,6 +114,11 @@ export default function App() {
   const [showAccountSwitcher, setShowAccountSwitcher] = useState(false);
   const [switchingAccountId, setSwitchingAccountId] = useState<string | null>(null);
   const [authNoticeError, setAuthNoticeError] = useState<string | null>(null);
+  const [quickLockSession, setQuickLockSessionState] = useState<QuickLockSession | null>(() =>
+    getQuickLockSession()
+  );
+  const [needsQuickPinSetup, setNeedsQuickPinSetup] = useState(false);
+  const [forgotQuickPinPending, setForgotQuickPinPending] = useState(false);
 
   const [users, setUsers] = useState<User[]>([]);
   const [posts, setPosts] = useState<PostItem[]>([]);
@@ -295,14 +308,21 @@ export default function App() {
   const handleLogout = useCallback(() => {
     const activeToken = getAuthToken();
     const currentId = meIdRef.current;
+    const activeQuickLock = getQuickLockSession();
     if (currentId) {
       setSavedAccounts(removeSavedAccount(currentId));
+    } else if (activeQuickLock?.userId) {
+      setSavedAccounts(removeSavedAccount(activeQuickLock.userId));
     } else if (activeToken) {
       const matched = getSavedAccounts().find((acc) => acc.token === activeToken);
       if (matched) {
         setSavedAccounts(removeSavedAccount(matched.id));
       }
     }
+    clearQuickLockSession();
+    setQuickLockSessionState(null);
+    setNeedsQuickPinSetup(false);
+    setForgotQuickPinPending(false);
     setAuthToken(null);
     setToken(null);
     setMe(null);
@@ -341,12 +361,22 @@ export default function App() {
     if (!data || !data.me || !data.me.id) {
       throw new Error('تعذر تحميل بيانات الحساب.');
     }
+    const currentLock = getQuickLockSession();
+    if (currentLock?.userId === data.me.id && !data.me.hasQuickPin) {
+      clearQuickLockSession();
+      setQuickLockSessionState(null);
+    }
+    const hasQuickLock = Boolean(getQuickLockSession() || data.me.hasQuickPin);
     const effectiveToken = data.refreshedToken || getAuthToken();
     if (data.refreshedToken) {
-      setAuthToken(data.refreshedToken);
+      setAuthToken(data.refreshedToken, { persistStorage: !hasQuickLock });
       setToken(data.refreshedToken);
+    } else if (hasQuickLock && effectiveToken) {
+      setAuthToken(effectiveToken, { persistStorage: false });
     }
-    if (effectiveToken) {
+    if (hasQuickLock) {
+      setSavedAccounts(removeSavedAccount(data.me.id));
+    } else if (effectiveToken) {
       setSavedAccounts(upsertSavedAccount(data.me, effectiveToken));
     }
     setMe(data.me);
@@ -370,6 +400,7 @@ export default function App() {
       Array.isArray(data.scientificInnovations) ? data.scientificInnovations : []
     );
     setOnlineUserIds(Array.isArray(data.onlineUserIds) ? data.onlineUserIds : []);
+    return data.me;
   }, []);
 
   useEffect(() => {
@@ -421,7 +452,7 @@ export default function App() {
     async (
       newToken: string,
       user?: User | null,
-      opts?: { viaBiometric?: boolean }
+      opts?: { viaBiometric?: boolean; viaQuickPin?: boolean }
     ) => {
       if (!newToken) {
         throw new Error('تعذر استلام رمز الجلسة.');
@@ -436,30 +467,83 @@ export default function App() {
       }
       resetTransientViewOnAccountChange(user);
       setAuthNoticeError(null);
-      setAuthToken(newToken);
+      const keepTokenMemoryOnly = Boolean(
+        opts?.viaQuickPin ||
+          user?.hasQuickPin ||
+          forgotQuickPinPending ||
+          (!opts?.viaBiometric && !user?.hasQuickPin)
+      );
+      setAuthToken(newToken, { persistStorage: !keepTokenMemoryOnly });
       setToken(newToken);
       if (user?.id) {
         setMe(user);
-        setSavedAccounts(upsertSavedAccount(user, newToken));
+        if (!keepTokenMemoryOnly) {
+          setSavedAccounts(upsertSavedAccount(user, newToken));
+        } else {
+          setSavedAccounts(removeSavedAccount(user.id));
+        }
       }
       setRestoringSession(false);
       setShowAccountSwitcher(false);
-      await loadBootstrap();
-      if (wasSignedInAsAnother && user?.fullName) {
-        showToast(`تم التبديل إلى حساب ${user.fullName}`);
+      const loadedMe = await loadBootstrap();
+      if (wasSignedInAsAnother && loadedMe?.fullName) {
+        showToast(`تم التبديل إلى حساب ${loadedMe.fullName}`);
       }
+
+      if (opts?.viaQuickPin) {
+        setQuickLockSessionState(getQuickLockSession());
+        setNeedsQuickPinSetup(false);
+        setForgotQuickPinPending(false);
+        return;
+      }
+
+      if (!opts?.viaBiometric && loadedMe?.id) {
+        if (!loadedMe.hasQuickPin || forgotQuickPinPending) {
+          setNeedsQuickPinSetup(true);
+          return;
+        }
+        const existingLock = getQuickLockSession();
+        if (!existingLock || existingLock.userId !== loadedMe.id) {
+          try {
+            const synced = await syncDeviceQuickLockToken();
+            setQuickLockSessionState(synced);
+          } catch {
+            setNeedsQuickPinSetup(true);
+            return;
+          }
+        } else {
+          setQuickLockSessionState(existingLock);
+        }
+      }
+
       if (
         !opts?.viaBiometric &&
-        nextUserId &&
+        loadedMe?.id &&
         isBiometricSupported() &&
-        !getBiometricAccounts().some((a) => a.userId === nextUserId)
+        !getBiometricAccounts().some((a) => a.userId === loadedMe.id)
       ) {
         setBiometricEnrollError(null);
         setShowBiometricEnrollPrompt(true);
       }
     },
-    [loadBootstrap, resetTransientViewOnAccountChange, showToast]
+    [forgotQuickPinPending, loadBootstrap, resetTransientViewOnAccountChange, showToast]
   );
+
+  const handleForgotQuickPin = useCallback(() => {
+    const currentLock = getQuickLockSession();
+    if (currentLock?.userId) {
+      setSavedAccounts(removeSavedAccount(currentLock.userId));
+    }
+    clearQuickLockSession();
+    setQuickLockSessionState(null);
+    setNeedsQuickPinSetup(false);
+    setForgotQuickPinPending(true);
+    setAuthToken(null);
+    setToken(null);
+    setMe(null);
+    setRestoringSession(false);
+    setAuthNoticeError('أدخل بريدك الإلكتروني وكلمة المرور لتسجيل الدخول وتعيين رمز سريع جديد.');
+  }, []);
 
   const handleSwitchToSavedAccount = useCallback(
     async (account: SavedAccountSession) => {
@@ -1175,6 +1259,19 @@ export default function App() {
   }
 
   if (!token || !me) {
+    if (quickLockSession && !token) {
+      return (
+        <QuickPinUnlockScreen
+          session={quickLockSession}
+          darkMode={darkMode}
+          onToggleDark={() => setDarkMode((d) => !d)}
+          onUnlocked={(unlockedToken, unlockedUser) =>
+            handleAuthenticated(unlockedToken, unlockedUser, { viaQuickPin: true })
+          }
+          onForgotPin={handleForgotQuickPin}
+        />
+      );
+    }
     return (
       <AuthScreen
         darkMode={darkMode}
@@ -1187,6 +1284,49 @@ export default function App() {
         onRemoveSavedAccount={(userId) => {
           setSavedAccounts(removeSavedAccount(userId));
           setAuthNoticeError(null);
+        }}
+      />
+    );
+  }
+
+  if (needsQuickPinSetup) {
+    return (
+      <QuickPinSetupScreen
+        user={me}
+        isResetAfterForgot={forgotQuickPinPending}
+        darkMode={darkMode}
+        onToggleDark={() => setDarkMode((d) => !d)}
+        onCompleted={(updatedUser) => {
+          setMe(updatedUser);
+          setUsers((prev) => prev.map((u) => (u.id === updatedUser.id ? updatedUser : u)));
+          setSavedAccounts(removeSavedAccount(updatedUser.id));
+          setQuickLockSessionState(getQuickLockSession());
+          setNeedsQuickPinSetup(false);
+          setForgotQuickPinPending(false);
+          showToast('تم حفظ كلمة المرور السريعة بنجاح');
+          if (
+            isBiometricSupported() &&
+            !getBiometricAccounts().some((a) => a.userId === updatedUser.id)
+          ) {
+            setBiometricEnrollError(null);
+            setShowBiometricEnrollPrompt(true);
+          }
+        }}
+        onSkip={() => {
+          const active = getAuthToken();
+          if (active && !me.hasQuickPin) {
+            setAuthToken(active, { persistStorage: true });
+            setSavedAccounts(upsertSavedAccount(me, active));
+          }
+          setNeedsQuickPinSetup(false);
+          setForgotQuickPinPending(false);
+          if (
+            isBiometricSupported() &&
+            !getBiometricAccounts().some((a) => a.userId === me.id)
+          ) {
+            setBiometricEnrollError(null);
+            setShowBiometricEnrollPrompt(true);
+          }
         }}
       />
     );
@@ -2038,7 +2178,12 @@ export default function App() {
             onUpdatedMe={(updated) => {
               setMe(updated);
               setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-              setSavedAccounts(updateSavedAccountUser(updated));
+              setQuickLockSessionState(getQuickLockSession());
+              if (updated.hasQuickPin || getQuickLockSession()) {
+                setSavedAccounts(removeSavedAccount(updated.id));
+              } else {
+                setSavedAccounts(updateSavedAccountUser(updated));
+              }
             }}
             onToggleFollow={handleToggleFollow}
             onStartDirectChat={handleStartDirectChat}
@@ -2267,6 +2412,42 @@ export default function App() {
                   <p className="text-xs font-bold">حسابي</p>
                   <p className="text-[11px] text-slate-500 dark:text-zinc-400">الملف والنسخة</p>
                 </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setProfileUserId(me.id);
+                  setActiveTab('profile');
+                  setShowMobileMore(false);
+                  window.setTimeout(() => {
+                    document
+                      .getElementById('quick-pin-settings')
+                      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  }, 120);
+                }}
+                className="col-span-2 p-3 rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950/40 text-right flex items-center justify-between gap-2.5 transition hover:border-emerald-300 dark:hover:border-emerald-800"
+              >
+                <div className="flex items-center gap-2.5">
+                  <KeyRound className="w-5 h-5 text-emerald-600 shrink-0" />
+                  <div>
+                    <p className="text-xs font-bold text-slate-900 dark:text-white">
+                      كلمة المرور السريعة (3 أحرف)
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                      تعيين أو تغيير رمز الدخول السريع من الإعدادات
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                    me.hasQuickPin
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-slate-200 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400'
+                  }`}
+                >
+                  {me.hasQuickPin ? 'مفعّلة' : 'إعداد'}
+                </span>
               </button>
 
               <button

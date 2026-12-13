@@ -9,6 +9,7 @@ import {
   MessageCircle,
   MessageSquare,
   Minimize2,
+  MoreVertical,
   Plus,
   RectangleHorizontal,
   Send,
@@ -68,6 +69,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const [activeCommentsReel, setActiveCommentsReel] = useState<PostItem | null>(null);
   const [commentText, setCommentText] = useState('');
   const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
+  const [openMenuReelId, setOpenMenuReelId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [zoomMedia, setZoomMedia] = useState<{
     src: string;
     caption?: string;
@@ -119,6 +122,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   }, [reels.length]);
 
   useEffect(() => {
+    setOpenMenuReelId(null);
     videoRefs.current.forEach((vid, i) => {
       if (!vid) return;
       if (i === activeIndex) {
@@ -454,15 +458,35 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     </button>
                   )}
                   {canDelete && (
-                    <button
-                      type="button"
-                      disabled={Boolean(deletingIds[reel.id])}
-                      onClick={() => handleDelete(reel.id)}
-                      className="w-9 h-9 rounded-full bg-black/55 text-rose-400 hover:bg-rose-600 hover:text-white disabled:opacity-40 flex items-center justify-center transition"
-                      aria-label="حذف الريلز"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <div className="relative">
+                      <button
+                        type="button"
+                        disabled={Boolean(deletingIds[reel.id])}
+                        onClick={() =>
+                          setOpenMenuReelId((curr) => (curr === reel.id ? null : reel.id))
+                        }
+                        className="w-9 h-9 rounded-full bg-black/55 text-white hover:bg-black/80 disabled:opacity-40 flex items-center justify-center transition"
+                        aria-label="خيارات المقطع"
+                        title="خيارات المقطع"
+                      >
+                        <MoreVertical className="w-4 h-4" />
+                      </button>
+                      {openMenuReelId === reel.id && (
+                        <div className="absolute left-0 mt-2 w-40 rounded-2xl bg-zinc-900/95 border border-zinc-700 shadow-2xl py-1.5 z-30">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenMenuReelId(null);
+                              setConfirmDeleteId(reel.id);
+                            }}
+                            className="w-full px-3.5 py-2 text-right text-xs font-semibold text-rose-400 hover:bg-rose-600/20 flex items-center gap-2"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>حذف المقطع</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
 
@@ -635,6 +659,53 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         authorName={zoomMedia?.authorName}
         onClose={() => setZoomMedia(null)}
       />
+
+      {confirmDeleteId && (
+        <div
+          className="fixed inset-0 z-[75] bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setConfirmDeleteId(null)}
+        >
+          <div
+            className="w-full max-w-sm bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 rounded-3xl p-5 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-500/15 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  تأكيد حذف الريلز
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
+                  هل تريد بالفعل حذف هذا الريلز؟ لا يمكن التراجع بعد الحذف.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-zinc-800">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteId(null)}
+                className="min-h-[40px] px-4 rounded-xl text-xs font-semibold text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = confirmDeleteId;
+                  setConfirmDeleteId(null);
+                  handleDelete(id);
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>حذف نهائياً</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

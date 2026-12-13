@@ -23,6 +23,7 @@ export interface User {
   following: string[];
   savedPosts: string[];
   blockedUsers?: string[];
+  hasQuickPin?: boolean;
   snapCount?: number;
   createdAt: number;
   isShowcase?: boolean;

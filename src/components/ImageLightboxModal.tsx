@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Minimize2, RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Maximize2, Minimize2, MoreVertical, RotateCcw, Trash2, X, ZoomIn, ZoomOut } from 'lucide-react';
 
 interface ImageLightboxModalProps {
   src: string | null;
   caption?: string;
   authorName?: string;
+  onRequestDelete?: () => void;
   onClose: () => void;
 }
 
@@ -12,11 +13,13 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
   src,
   caption,
   authorName,
+  onRequestDelete,
   onClose,
 }) => {
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
@@ -26,6 +29,7 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
   useEffect(() => {
     setScale(1);
     setOffset({ x: 0, y: 0 });
+    setMenuOpen(false);
   }, [src]);
 
   useEffect(() => {
@@ -187,6 +191,34 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
           >
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
+          {onRequestDelete && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center"
+                title="خيارات"
+                aria-label="خيارات"
+              >
+                <MoreVertical className="w-4 h-4" />
+              </button>
+              {menuOpen && (
+                <div className="absolute left-0 mt-2 w-40 rounded-2xl bg-zinc-900/95 border border-zinc-700 shadow-2xl py-1.5 z-30">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onRequestDelete();
+                    }}
+                    className="w-full px-3.5 py-2 text-right text-xs font-semibold text-rose-400 hover:bg-rose-600/20 flex items-center gap-2"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>حذف المقطع / الصورة</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           <button
             type="button"
             onClick={() => {

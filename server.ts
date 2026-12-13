@@ -98,6 +98,8 @@ interface StoredUser {
   following: string[];
   savedPosts: string[];
   blockedUsers?: string[];
+  quickPinHash?: string | null;
+  quickPinUpdatedAt?: number;
   snapCount?: number;
   createdAt: number;
   isShowcase?: boolean;
@@ -750,15 +752,21 @@ function verifyPassword(password: string, storedHash: string | null): boolean {
   return crypto.timingSafeEqual(derived, original);
 }
 
-function signToken(userId: string): string {
-  const payload = Buffer.from(
-    JSON.stringify({ uid: userId, iat: Date.now(), exp: Date.now() + 90 * 24 * 3600 * 1000 })
-  ).toString('base64url');
+function signToken(userId: string, opts?: { pwdAt?: number }): string {
+  const payloadObj: Record<string, unknown> = {
+    uid: userId,
+    iat: Date.now(),
+    exp: Date.now() + 90 * 24 * 3600 * 1000,
+  };
+  if (typeof opts?.pwdAt === 'number') {
+    payloadObj.pwdAt = opts.pwdAt;
+  }
+  const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-function verifyToken(token: string): string | null {
+function verifyTokenPayload(token: string): { uid: string; pwdAt?: number } | null {
   try {
     const parts = token.split('.');
     if (parts.length !== 2) return null;
@@ -771,12 +779,67 @@ function verifyToken(token: string): string | null {
     }
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
       uid?: string;
+      kind?: string;
+      pwdAt?: number;
       exp?: number;
     };
-    if (!decoded.uid || !decoded.exp || decoded.exp < Date.now()) {
+    if (decoded.kind || !decoded.uid || !decoded.exp || decoded.exp < Date.now()) {
       return null;
     }
-    return decoded.uid;
+    return {
+      uid: decoded.uid,
+      pwdAt: typeof decoded.pwdAt === 'number' ? decoded.pwdAt : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function verifyToken(token: string): string | null {
+  return verifyTokenPayload(token)?.uid || null;
+}
+
+function signQuickLockToken(userId: string, pinVer: number): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      uid: userId,
+      kind: 'quick_lock',
+      pinVer,
+      iat: Date.now(),
+      exp: Date.now() + 90 * 24 * 3600 * 1000,
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyQuickLockToken(lockToken: string): { uid: string; pinVer: number } | null {
+  try {
+    const parts = lockToken.split('.');
+    if (parts.length !== 2) return null;
+    const [payload, sig] = parts;
+    const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+      uid?: string;
+      kind?: string;
+      pinVer?: number;
+      exp?: number;
+    };
+    if (
+      decoded.kind !== 'quick_lock' ||
+      !decoded.uid ||
+      typeof decoded.pinVer !== 'number' ||
+      !decoded.exp ||
+      decoded.exp < Date.now()
+    ) {
+      return null;
+    }
+    return { uid: decoded.uid, pinVer: decoded.pinVer };
   } catch {
     return null;
   }
@@ -797,6 +860,7 @@ function sanitizeUser(user: StoredUser, includeContact = false) {
     following: user.following,
     savedPosts: user.savedPosts,
     blockedUsers: includeContact ? user.blockedUsers || [] : undefined,
+    hasQuickPin: includeContact ? Boolean(user.quickPinHash) : undefined,
     snapCount: user.snapCount ?? 0,
     createdAt: user.createdAt,
     isShowcase: user.isShowcase,
@@ -898,6 +962,7 @@ function addUserToCommunityGroup(userId: string): void {
 
 interface AuthedRequest extends Request {
   currentUser?: StoredUser;
+  tokenPwdAt?: number;
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
@@ -907,12 +972,12 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     return;
   }
   const token = header.slice('Bearer '.length).trim();
-  const userId = verifyToken(token);
-  if (!userId) {
+  const verified = verifyTokenPayload(token);
+  if (!verified) {
     res.status(401).json({ error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً.' });
     return;
   }
-  const user = db.users.find((u) => u.id === userId);
+  const user = db.users.find((u) => u.id === verified.uid);
   if (!user) {
     res.status(401).json({ error: 'الحساب غير موجود أو تم حذفه.' });
     return;
@@ -922,6 +987,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
     return;
   }
   req.currentUser = user;
+  req.tokenPwdAt = verified.pwdAt;
   next();
 }
 
@@ -1190,7 +1256,7 @@ async function startServer(): Promise<void> {
     persist();
     broadcastAll({ type: 'user:created', user: sanitizeUser(newAdmin) });
 
-    const token = signToken(newAdmin.id);
+    const token = signToken(newAdmin.id, { pwdAt: Date.now() });
     res.status(201).json({ token, user: sanitizeUser(newAdmin, true) });
   });
 
@@ -1257,7 +1323,7 @@ async function startServer(): Promise<void> {
     persist();
     broadcastAll({ type: 'user:created', user: sanitizeUser(newUser) });
 
-    const token = signToken(newUser.id);
+    const token = signToken(newUser.id, { pwdAt: Date.now() });
     res.status(201).json({ token, user: sanitizeUser(newUser, true) });
   });
 
@@ -1280,7 +1346,7 @@ async function startServer(): Promise<void> {
         res.status(500).json({ error: 'الحساب الرسمي غير مهيأ بعد.' });
         return;
       }
-      const token = signToken(adminUser.id);
+      const token = signToken(adminUser.id, { pwdAt: Date.now() });
       res.json({ token, user: sanitizeUser(adminUser, true) });
       return;
     }
@@ -1304,7 +1370,7 @@ async function startServer(): Promise<void> {
           res.status(500).json({ error: 'الحساب الرسمي غير مهيأ بعد.' });
           return;
         }
-        const token = signToken(adminUser.id);
+        const token = signToken(adminUser.id, { pwdAt: Date.now() });
         res.json({ token, user: sanitizeUser(adminUser, true) });
         return;
       }
@@ -1325,7 +1391,7 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: 'تم تعليق هذا الحساب من قبل إدارة التطبيق.' });
       return;
     }
-    const token = signToken(user.id);
+    const token = signToken(user.id, { pwdAt: Date.now() });
     res.json({ token, user: sanitizeUser(user, true) });
   });
 
@@ -1394,7 +1460,7 @@ async function startServer(): Promise<void> {
         res.status(403).json({ error: 'تم تعليق هذا الحساب من قبل إدارة التطبيق.' });
         return;
       }
-      const token = signToken(existing.id);
+      const token = signToken(existing.id, { pwdAt: Date.now() });
       res.json({ token, user: sanitizeUser(existing, true), alreadyExisted: true });
       return;
     }
@@ -1513,7 +1579,7 @@ async function startServer(): Promise<void> {
       broadcastAll({ type: 'post:created', post });
     }
 
-    const token = signToken(restoredUser.id);
+    const token = signToken(restoredUser.id, { pwdAt: Date.now() });
     res.status(201).json({ token, user: sanitizeUser(restoredUser, true) });
   });
 
@@ -1521,6 +1587,236 @@ async function startServer(): Promise<void> {
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
     const me = req.currentUser!;
     res.json({ user: sanitizeUser(me, true) });
+  });
+
+  // ================== 3-CHARACTER QUICK PIN UNLOCK (كلمة المرور السريعة) ==================
+
+  const QUICK_PIN_MAX_ATTEMPTS = 5;
+  const QUICK_PIN_WINDOW_MS = 15 * 60 * 1000;
+  const quickPinFailuresByUser = new Map<string, { count: number; windowStart: number }>();
+  const quickPinFailuresByIp = new Map<string, { count: number; windowStart: number }>();
+
+  function normalizeQuickPin(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || /\s/.test(trimmed)) return null;
+    if ([...trimmed].length !== 3) return null;
+    return trimmed;
+  }
+
+  function verifyAccountPasswordOrPin(
+    user: StoredUser,
+    tokenPwdAt: number | undefined,
+    opts: { currentPin?: unknown; password?: unknown }
+  ): boolean {
+    if (typeof tokenPwdAt === 'number' && Date.now() - tokenPwdAt < 15 * 60 * 1000) {
+      return true;
+    }
+    if (
+      typeof opts.currentPin === 'string' &&
+      user.quickPinHash &&
+      verifyPassword(opts.currentPin.trim(), user.quickPinHash)
+    ) {
+      return true;
+    }
+    if (typeof opts.password === 'string' && opts.password.length > 0) {
+      if (user.passwordHash && verifyPassword(opts.password, user.passwordHash)) {
+        return true;
+      }
+      const envPasscode = getConfiguredAdminPasscode();
+      if (user.role === 'admin' && envPasscode) {
+        const a = Buffer.from(opts.password);
+        const b = Buffer.from(envPasscode);
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Create or update the 3-character Quick PIN (first-time after password login or from Settings)
+  app.post('/api/auth/quick-pin', requireAuth, (req: AuthedRequest, res) => {
+    const me = req.currentUser!;
+    const { pin, currentPin, password } = req.body as {
+      pin?: unknown;
+      currentPin?: unknown;
+      password?: unknown;
+    };
+
+    const validPin = normalizeQuickPin(pin);
+    if (!validPin) {
+      res.status(400).json({ error: 'يجب أن تتكوّن كلمة المرور السريعة من 3 أحرف بالضبط (بدون مسافات).' });
+      return;
+    }
+
+    if (me.quickPinHash) {
+      const authorized = verifyAccountPasswordOrPin(me, req.tokenPwdAt, { currentPin, password });
+      if (!authorized) {
+        res.status(401).json({ error: 'يرجى إدخال الرمز السريع الحالي أو كلمة مرور الحساب لتغيير الرمز.' });
+        return;
+      }
+    }
+
+    const updatedAt = Math.max(Date.now(), (me.quickPinUpdatedAt || 0) + 1);
+    me.quickPinHash = hashPassword(validPin);
+    me.quickPinUpdatedAt = updatedAt;
+    quickPinFailuresByUser.delete(me.id);
+    persist();
+
+    const lockToken = signQuickLockToken(me.id, updatedAt);
+    res.json({
+      ok: true,
+      lockToken,
+      user: sanitizeUser(me, true),
+    });
+  });
+
+  // Issue a device quick-lock token for an already configured account (requires recent password login or PIN verification)
+  app.post('/api/auth/quick-pin/lock-token', requireAuth, (req: AuthedRequest, res) => {
+    const me = req.currentUser!;
+    if (!me.quickPinHash || !me.quickPinUpdatedAt) {
+      res.status(404).json({ error: 'لم يتم إعداد رمز سريع لهذا الحساب بعد.' });
+      return;
+    }
+    const { pin } = req.body as { pin?: unknown };
+    const authorized =
+      (typeof req.tokenPwdAt === 'number' && Date.now() - req.tokenPwdAt < 15 * 60 * 1000) ||
+      (typeof pin === 'string' && verifyPassword(pin.trim(), me.quickPinHash));
+    if (!authorized) {
+      res.status(401).json({ error: 'يرجى تأكيد الرمز السريع أو كلمة المرور لحفظ قفل الجلسة.' });
+      return;
+    }
+    const lockToken = signQuickLockToken(me.id, me.quickPinUpdatedAt);
+    res.json({ lockToken, user: sanitizeUser(me, true) });
+  });
+
+  // Unlock a preserved quick-lock session using the 3-character Quick PIN (strictly rate-limited)
+  app.post('/api/auth/quick-pin/unlock', (req, res) => {
+    const now = Date.now();
+    const clientIp = (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 80);
+    const ipEntry = quickPinFailuresByIp.get(clientIp);
+    if (ipEntry && now - ipEntry.windowStart < QUICK_PIN_WINDOW_MS && ipEntry.count >= 20) {
+      res.status(429).json({
+        error: 'تم تجاوز الحد المسموح للمحاولات من هذا الجهاز، يرجى تسجيل الدخول بالبريد الإلكتروني وكلمة المرور.',
+        requiresPasswordLogin: true,
+      });
+      return;
+    }
+
+    const { lockToken, pin } = req.body as { lockToken?: unknown; pin?: unknown };
+    if (typeof lockToken !== 'string' || !lockToken.trim()) {
+      res.status(401).json({
+        error: 'انتهت صلاحية الجلسة المحفوظة، يرجى تسجيل الدخول بالبريد الإلكتروني وكلمة المرور.',
+        requiresPasswordLogin: true,
+      });
+      return;
+    }
+
+    const decoded = verifyQuickLockToken(lockToken.trim());
+    if (!decoded) {
+      res.status(401).json({
+        error: 'انتهت صلاحية الجلسة المحفوظة، يرجى تسجيل الدخول بالبريد الإلكتروني وكلمة المرور.',
+        requiresPasswordLogin: true,
+      });
+      return;
+    }
+
+    const user = db.users.find((u) => u.id === decoded.uid && !u.isShowcase);
+    if (!user) {
+      res.status(404).json({
+        error: 'الحساب غير موجود، يرجى تسجيل الدخول مجدداً.',
+        requiresPasswordLogin: true,
+      });
+      return;
+    }
+    if (user.isSuspended) {
+      res.status(403).json({
+        error: 'تم تعليق هذا الحساب من قبل إدارة التطبيق.',
+        requiresPasswordLogin: true,
+      });
+      return;
+    }
+    if (!user.quickPinHash || !user.quickPinUpdatedAt || user.quickPinUpdatedAt !== decoded.pinVer) {
+      res.status(401).json({
+        error: 'تم تحديث الرمز السريع أو إبطال هذا القفل، يرجى تسجيل الدخول بالبريد الإلكتروني وكلمة المرور.',
+        requiresPasswordLogin: true,
+      });
+      return;
+    }
+
+    const validPin = normalizeQuickPin(pin);
+    if (!validPin) {
+      res.status(400).json({ error: 'يرجى إدخال الرمز السريع المكوّن من 3 أحرف.' });
+      return;
+    }
+
+    if (!verifyPassword(validPin, user.quickPinHash)) {
+      const existingIp = quickPinFailuresByIp.get(clientIp);
+      const nextIpCount =
+        existingIp && now - existingIp.windowStart < QUICK_PIN_WINDOW_MS ? existingIp.count + 1 : 1;
+      quickPinFailuresByIp.set(clientIp, {
+        count: nextIpCount,
+        windowStart: existingIp && now - existingIp.windowStart < QUICK_PIN_WINDOW_MS ? existingIp.windowStart : now,
+      });
+
+      const existingUser = quickPinFailuresByUser.get(user.id);
+      const inWindow = existingUser && now - existingUser.windowStart < QUICK_PIN_WINDOW_MS;
+      const nextCount = inWindow ? existingUser.count + 1 : 1;
+
+      if (nextCount >= QUICK_PIN_MAX_ATTEMPTS) {
+        // Revoke active quick-lock tokens by advancing quickPinUpdatedAt and force full password login
+        user.quickPinUpdatedAt = Math.max(Date.now(), (user.quickPinUpdatedAt || 0) + 1);
+        quickPinFailuresByUser.delete(user.id);
+        persist();
+        res.status(423).json({
+          error: 'تم استنفاد المحاولات الخاطئة للرمز السريع. لأمان حسابك، يرجى تسجيل الدخول بالبريد الإلكتروني وكلمة المرور.',
+          requiresPasswordLogin: true,
+        });
+        return;
+      }
+
+      quickPinFailuresByUser.set(user.id, {
+        count: nextCount,
+        windowStart: inWindow ? existingUser.windowStart : now,
+      });
+      const remaining = QUICK_PIN_MAX_ATTEMPTS - nextCount;
+      res.status(401).json({
+        error: `الرمز السريع غير صحيح (المتبقي ${remaining} محاولات).`,
+        remainingAttempts: remaining,
+      });
+      return;
+    }
+
+    quickPinFailuresByUser.delete(user.id);
+    const freshToken = signToken(user.id);
+    const freshLockToken = signQuickLockToken(user.id, user.quickPinUpdatedAt);
+    res.json({
+      token: freshToken,
+      lockToken: freshLockToken,
+      user: sanitizeUser(user, true),
+    });
+  });
+
+  // Disable quick PIN from Settings
+  app.delete('/api/auth/quick-pin', requireAuth, (req: AuthedRequest, res) => {
+    const me = req.currentUser!;
+    const { currentPin, password } = (req.body || {}) as {
+      currentPin?: unknown;
+      password?: unknown;
+    };
+    if (me.quickPinHash) {
+      const authorized = verifyAccountPasswordOrPin(me, req.tokenPwdAt, { currentPin, password });
+      if (!authorized) {
+        res.status(401).json({ error: 'يرجى تأكيد الرمز السريع الحالي أو كلمة المرور لإلغاء القفل السريع.' });
+        return;
+      }
+    }
+    me.quickPinHash = null;
+    me.quickPinUpdatedAt = Math.max(Date.now(), (me.quickPinUpdatedAt || 0) + 1);
+    quickPinFailuresByUser.delete(me.id);
+    persist();
+    res.json({ ok: true, user: sanitizeUser(me, true) });
   });
 
   // ================== WEBAUTHN BIOMETRIC PASSKEY LOGIN (الدخول بالبصمة) ==================

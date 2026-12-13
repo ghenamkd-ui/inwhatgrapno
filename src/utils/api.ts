@@ -34,11 +34,15 @@ function readStoredToken(): string | null {
 
 let authToken: string | null = readStoredToken();
 
-export function setAuthToken(token: string | null): void {
+export function setAuthToken(
+  token: string | null,
+  options?: { persistStorage?: boolean }
+): void {
   authToken = token;
+  const shouldPersist = options?.persistStorage !== false;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      if (token) {
+      if (token && shouldPersist) {
         window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
       } else {
         window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);

@@ -1080,7 +1080,7 @@ export const ChatsWorkspace: React.FC<ChatsWorkspaceProps> = ({
                             <button
                               type="button"
                               onClick={() => handleDeleteMessage(msg.id)}
-                              className="opacity-0 group-hover:opacity-100 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 transition"
+                              className="opacity-70 sm:opacity-0 sm:group-hover:opacity-100 p-1.5 rounded-lg text-slate-400 hover:text-rose-500 transition"
                               aria-label="حذف الرسالة"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
